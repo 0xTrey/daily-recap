@@ -10,6 +10,8 @@ Prerequisites:
 2. Google Cloud project with Calendar, Gmail, Docs, Drive APIs enabled
 """
 
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -22,6 +24,40 @@ SCOPES = [
 ]
 
 PROJECT_ROOT = Path(__file__).parent
+
+
+def _write_token(token_path: Path, token_json: str) -> None:
+    """Write the OAuth token so only the current user can read it."""
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = _open_token(token_path, os.O_WRONLY | os.O_CREAT)
+    try:
+        os.ftruncate(fd, 0)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(token_json)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _restrict_token_file(token_path: Path) -> None:
+    """Tighten an existing token before it is read, even if it is still valid."""
+    fd = _open_token(token_path, os.O_RDONLY)
+    os.close(fd)
+
+
+def _open_token(token_path: Path, flags: int) -> int:
+    if token_path.is_symlink():
+        raise ValueError("Refusing a symlinked OAuth token path")
+    fd = os.open(token_path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("OAuth token path must be a regular file")
+        os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def check_dependencies():
@@ -58,7 +94,8 @@ def setup_credentials():
         sys.exit(1)
 
     creds = None
-    if token_path.exists():
+    if token_path.exists() or token_path.is_symlink():
+        _restrict_token_file(token_path)
         creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
 
     if not creds or not creds.valid:
@@ -70,8 +107,7 @@ def setup_credentials():
             flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), SCOPES)
             creds = flow.run_local_server(port=0)
 
-        with open(token_path, "w") as f:
-            f.write(creds.to_json())
+        _write_token(token_path, creds.to_json())
         print(f"Credentials saved to {token_path}")
 
     return creds
